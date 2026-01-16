@@ -201,6 +201,7 @@ impl<Value: 'static + Clone + PartialEq + Send> WithBound<Value> for Binding<Val
     {
         f(&self.value.lock().unwrap().value)
     }
+    
     fn with_mut<F>(&self, f: F)
     where
         F: FnOnce(&mut Value) -> bool,
