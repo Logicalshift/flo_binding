@@ -573,3 +573,232 @@ fn rope_stream_returns_multiple_edits_in_order() {
 
     assert!(actual == expected, "Edits received from the stream did not mirror the source rope when applied in order (mirror: {:?}, expected: {:?})", actual, expected);
 }
+
+// Extracts the starting position of the range an action edits
+fn action_range_start<Cell, Attribute>(action: &RopeAction<Cell, Attribute>) -> usize {
+    match action {
+        RopeAction::Replace(range, _)              => range.start,
+        RopeAction::SetAttributes(range, _)        => range.start,
+        RopeAction::ReplaceAttributes(range, _, _) => range.start,
+    }
+}
+
+#[test]
+fn rope_stream_batched_edits_return_in_descending_order() {
+    // Three batched edits at spread-out positions
+    let rope            = RopeBindingMut::<usize, ()>::new();
+    let mut rope_stream = rope.follow_changes();
+
+    rope.replace(0..0, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    executor::block_on(async { rope_stream.next().await });   // drain initial
+
+    // Batched so the PullRope collects them into a single pull
+    rope.replace(1..2, vec![20, 21]);        // grow at a low position
+    rope.replace(5..6, vec![50]);            // replace at a mid position
+    rope.replace(9..11, vec![90, 91, 92]);   // grow at a high position
+
+    // Collect the three batched actions
+    let actions = executor::block_on(async {
+        let mut actions = vec![];
+        for _ in 0..3 {
+            actions.push(rope_stream.next().await);
+        }
+        actions
+    });
+
+    // PullRope returns batched edits highest-position first so they can be applied directly to a
+    // rope in the original state; the stream should preserve that order (not reverse it)
+    let starts = actions.iter().map(|action| match action {
+        Some(action) => action_range_start(action),
+        None         => panic!("stream ended before all three actions were read"),
+    }).collect::<Vec<_>>();
+
+    assert!(starts[0] > starts[1] && starts[1] > starts[2],
+        "batched actions were not returned in descending position order: {:?}", starts);
+
+    // Applying them in the received order should mirror the source rope
+    let mut mirror = AttributedRope::<usize, ()>::new();
+    mirror.replace(0..0, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+    for action in actions.into_iter().flatten() {
+        mirror.edit(action);
+    }
+
+    let expected = rope.read_cells(0..rope.len()).collect::<Vec<_>>();
+    let actual   = mirror.read_cells(0..mirror.len()).cloned().collect::<Vec<_>>();
+    assert!(actual == expected, "mirror {:?} != source {:?}", actual, expected);
+}
+
+#[test]
+fn rope_stream_batched_edits_across_multiple_pulls() {
+    // Checks that a batch that is still draining keeps its order when a new batch arrives:
+    // the remainder of the first batch must be returned before the second batch's actions
+    let rope            = RopeBindingMut::<usize, ()>::new();
+    let mut rope_stream = rope.follow_changes();
+
+    rope.replace(0..0, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    executor::block_on(async { rope_stream.next().await });   // drain initial
+
+    // First batch: two edits (pulled together)
+    rope.replace(1..3, vec![20, 21, 22, 23]);
+    rope.replace(8..10, vec![80]);
+
+    // Read only the first action of the first batch, leaving the rest draining
+    let a1 = executor::block_on(async { rope_stream.next().await });
+
+    // Second batch: two more edits while the first batch is still draining
+    rope.replace(0..1, vec![100]);
+    rope.replace(9..11, vec![200, 201]);
+
+    // Read the remaining three actions (one left from batch one, then two from batch two)
+    let a2 = executor::block_on(async { rope_stream.next().await });
+    let a3 = executor::block_on(async { rope_stream.next().await });
+    let a4 = executor::block_on(async { rope_stream.next().await });
+
+    // Apply all four in received order to a mirror of the initial state
+    let mut mirror = AttributedRope::<usize, ()>::new();
+    mirror.replace(0..0, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+    for action in vec![a1, a2, a3, a4].into_iter().flatten() {
+        mirror.edit(action);
+    }
+
+    let expected = rope.read_cells(0..rope.len()).collect::<Vec<_>>();
+    let actual   = mirror.read_cells(0..mirror.len()).cloned().collect::<Vec<_>>();
+    assert!(actual == expected, "mirror {:?} != source {:?}", actual, expected);
+}
+
+#[test]
+fn rope_stream_multiple_streams_receive_same_order() {
+    // Two independent streams on the same rope should both receive the batched edits in the same order
+    let rope         = RopeBindingMut::<usize, ()>::new();
+    let mut stream_a = rope.follow_changes();
+    let mut stream_b = rope.follow_changes();
+
+    rope.replace(0..0, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    executor::block_on(async { stream_a.next().await });   // drain initial on both streams
+    executor::block_on(async { stream_b.next().await });
+
+    // Batched edits
+    rope.replace(1..3, vec![20, 21, 22, 23]);
+    rope.replace(8..10, vec![80]);
+
+    let a1 = executor::block_on(async { stream_a.next().await });
+    let a2 = executor::block_on(async { stream_a.next().await });
+    let b1 = executor::block_on(async { stream_b.next().await });
+    let b2 = executor::block_on(async { stream_b.next().await });
+
+    assert!(a1 == b1 && a2 == b2, "streams received different actions/order: a=({:?}, {:?}), b=({:?}, {:?})", a1, a2, b1, b2);
+
+    // The received order should mirror the source rope
+    let mut mirror = AttributedRope::<usize, ()>::new();
+    mirror.replace(0..0, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+    for action in vec![a1, a2].into_iter().flatten() {
+        mirror.edit(action);
+    }
+
+    let expected = rope.read_cells(0..rope.len()).collect::<Vec<_>>();
+    let actual   = mirror.read_cells(0..mirror.len()).cloned().collect::<Vec<_>>();
+    assert!(actual == expected, "mirror {:?} != source {:?}", actual, expected);
+}
+
+#[test]
+fn rope_stream_many_batched_edits_in_order() {
+    // Five length-changing edits, made high-to-low so each edit's position is stable.
+    // Both the descending-order assertion and the mirror check are sensitive to reversal here.
+    let rope            = RopeBindingMut::<usize, ()>::new();
+    let mut rope_stream = rope.follow_changes();
+
+    rope.replace(0..0, (0..20).collect::<Vec<_>>());
+    executor::block_on(async { rope_stream.next().await });   // drain initial
+
+    rope.replace(16..18, vec![100, 101, 102]);
+    rope.replace(12..14, vec![120]);
+    rope.replace(8..10, vec![80, 81, 82, 83]);
+    rope.replace(4..6, vec![40]);
+    rope.replace(0..1, vec![0, 1, 2]);
+
+    // Collect the five batched actions
+    let actions = executor::block_on(async {
+        let mut actions = vec![];
+        for _ in 0..5 {
+            actions.push(rope_stream.next().await);
+        }
+        actions
+    });
+
+    // Should be returned highest-position first
+    let starts = actions.iter().map(|action| match action {
+        Some(action) => action_range_start(action),
+        None         => panic!("stream ended before all five actions were read"),
+    }).collect::<Vec<_>>();
+
+    assert!(starts.windows(2).all(|w| w[0] > w[1]),
+        "batched actions were not returned in descending position order: {:?}", starts);
+
+    // Applying them in received order should mirror the source rope
+    let mut mirror = AttributedRope::<usize, ()>::new();
+    mirror.replace(0..0, (0..20).collect::<Vec<_>>());
+
+    for action in actions.into_iter().flatten() {
+        mirror.edit(action);
+    }
+
+    let expected = rope.read_cells(0..rope.len()).collect::<Vec<_>>();
+    let actual   = mirror.read_cells(0..mirror.len()).cloned().collect::<Vec<_>>();
+    assert!(actual == expected, "mirror {:?} != source {:?}", actual, expected);
+}
+
+// Reads the cells and the attribute at each position from a rope binding snapshot
+fn snapshot_cells_and_attributes<R>(rope: &R) -> (Vec<usize>, Vec<u32>)
+where
+    R: Bound<Value = AttributedRope<usize, u32>>,
+{
+    let snapshot = rope.get();
+    let len      = snapshot.len();
+    let cells    = snapshot.read_cells(0..len).cloned().collect::<Vec<_>>();
+    let attrs    = (0..len).map(|pos| snapshot.read_attributes(pos).0.clone()).collect::<Vec<_>>();
+    (cells, attrs)
+}
+
+#[test]
+fn rope_stream_batched_attribute_edits_in_order() {
+    // Batched edits that change attributes as well as cells; pull_changes splits attribute
+    // changes into ReplaceAttributes actions, which must also arrive in the correct order
+    let rope            = RopeBindingMut::<usize, u32>::new();
+    let mut rope_stream = rope.follow_changes();
+
+    rope.replace_attributes(0..0, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 1);
+    executor::block_on(async { rope_stream.next().await });   // drain initial
+
+    // Batched: attribute change at a low range, cell replacement at a high range
+    rope.set_attributes(1..3, 9);
+    rope.replace(6..8, vec![60, 61, 62]);
+
+    let a1 = executor::block_on(async { rope_stream.next().await });
+    let a2 = executor::block_on(async { rope_stream.next().await });
+
+    // Highest-position action first
+    let s1 = a1.as_ref().map(action_range_start);
+    let s2 = a2.as_ref().map(action_range_start);
+    assert!(matches!((s1, s2), (Some(x), Some(y)) if x > y),
+        "attribute actions not in descending order: {:?}, {:?}", a1, a2);
+
+    // Apply in received order to a mirror and compare cells + attributes
+    let mut mirror = AttributedRope::<usize, u32>::new();
+    mirror.replace_attributes(0..0, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 1);
+
+    for action in vec![a1, a2].into_iter().flatten() {
+        mirror.edit(action);
+    }
+
+    let expected = snapshot_cells_and_attributes(&rope);
+    let len      = mirror.len();
+    let actual   = (
+        mirror.read_cells(0..len).cloned().collect::<Vec<_>>(),
+        (0..len).map(|pos| mirror.read_attributes(pos).0.clone()).collect::<Vec<_>>(),
+    );
+
+    assert!(actual == expected, "attribute mirror {:?} != source {:?}", actual, expected);
+}
