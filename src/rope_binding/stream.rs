@@ -47,7 +47,7 @@ where
     fn poll_next(mut self: Pin<&mut Self>, ctxt: &mut Context<'_>) -> Poll<Option<RopeAction<Cell, Attribute>>> { 
         // If we've got a set of actions we're already reading, then return those as fast as we can
         if self.draining.len() > 0 {
-            return Poll::Ready(self.draining.pop_back());
+            return Poll::Ready(self.draining.pop_front());
         }
 
         // If we're waiting for the core to return to us, borrow the future from there
@@ -115,7 +115,7 @@ where
                 } else {
                     // Have some actions ready
                     self.draining = actions;
-                    Poll::Ready(self.draining.pop_back())
+                    Poll::Ready(self.draining.pop_front())
                 }
             }
 
