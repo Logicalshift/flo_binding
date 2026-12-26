@@ -25,6 +25,76 @@ fn mutable_rope_sends_changes_to_stream() {
 }
 
 #[test]
+fn mutable_rope_follow_changes_from_empty_reads_latest_content() {
+    let rope = RopeBindingMut::<usize, u32>::new();
+    rope.replace_attributes(0..0, vec![1, 2, 3], 1);
+
+    // Pull the original content before creating the stream so the initial content cannot
+    // simply be read from changes that are still waiting in the core's PullRope.
+    assert!(rope.len() == 3);
+
+    let mut rope_stream = rope.follow_changes_from_empty();
+
+    // These edits happen after creating the stream but before its first read. Only the latest
+    // state should be sent, rather than the original content followed by these edits.
+    rope.replace(1..2, vec![8, 9]);
+    rope.set_attributes(0..4, 7);
+
+    let initial = executor::block_on(async { rope_stream.next().await });
+    assert!(initial == Some(RopeAction::ReplaceAttributes(0..0, vec![1, 8, 9, 3], 7)));
+
+    // Once the initial content has been read, the stream returns normal incremental edits.
+    rope.replace(1..3, vec![10]);
+    let change = executor::block_on(async { rope_stream.next().await });
+    assert!(change == Some(RopeAction::Replace(1..3, vec![10])));
+}
+
+#[test]
+fn follow_changes_from_empty_preserves_attribute_runs() {
+    let rope = RopeBindingMut::<usize, u32>::new();
+    rope.replace_attributes(0..0, vec![1, 2, 3, 4], 1);
+    rope.set_attributes(2..4, 9);
+    assert!(rope.len() == 4);
+
+    let mut stream = rope.follow_changes_from_empty();
+    let actions = executor::block_on(async {
+        vec![stream.next().await, stream.next().await]
+    });
+
+    // Attribute runs are inserted in reverse order so that each insertion at position zero
+    // reconstructs the original rope.
+    assert!(actions == vec![
+        Some(RopeAction::ReplaceAttributes(0..0, vec![3, 4], 9)),
+        Some(RopeAction::ReplaceAttributes(0..0, vec![1, 2], 1)),
+    ]);
+
+    let mut mirror = AttributedRope::new();
+    for action in actions.into_iter().flatten() {
+        mirror.edit(action);
+    }
+
+    assert!(mirror.read_cells(0..4).cloned().collect::<Vec<_>>() == vec![1, 2, 3, 4]);
+    assert!((0..4).map(|pos| mirror.read_attributes(pos).0).collect::<Vec<_>>() == vec![&1, &1, &9, &9]);
+}
+
+#[test]
+fn rope_follow_changes_from_empty_reads_latest_content() {
+    let cells       = bind(vec![1, 2, 3]);
+    let cells_copy  = cells.clone();
+    let rope        = RopeBinding::<usize, u32>::computed(move || cells_copy.get());
+    let mut stream  = rope.follow_changes_from_empty();
+
+    // The computed rope has not been read yet, so its first value should be the latest value.
+    cells.set(vec![4, 5]);
+    let initial = executor::block_on(async { stream.next().await });
+    assert!(initial == Some(RopeAction::ReplaceAttributes(0..0, vec![4, 5], 0)));
+
+    cells.set(vec![6, 7, 8]);
+    let change = executor::block_on(async { stream.next().await });
+    assert!(change == Some(RopeAction::Replace(0..2, vec![6, 7, 8])));
+}
+
+#[test]
 fn watch_mutable_rope() {
     // Create a rope that copies changes from a mutable rope
     let mutable_rope        = RopeBindingMut::<usize, ()>::new();

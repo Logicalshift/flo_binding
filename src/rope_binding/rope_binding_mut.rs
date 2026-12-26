@@ -236,6 +236,7 @@ where
                 waker:              None,
                 pending_changes:    VecDeque::new(),
                 needs_pull:         false,
+                needs_initial_content: false,
             };
             core.stream_states.push(state);
 
@@ -251,6 +252,23 @@ where
             draining:       VecDeque::new(),
             retains_core:   false,
         }
+    }
+
+    ///
+    /// Creates a stream that starts with the entire current content of this rope
+    ///
+    fn follow_changes_from_empty(&self) -> RopeStream<Cell, Attribute> {
+        let stream      = self.follow_changes();
+        let stream_id   = stream.identifier;
+
+        self.core.sync(|core| {
+            core.stream_states.iter_mut()
+                .find(|state| state.identifier == stream_id)
+                .unwrap()
+                .needs_initial_content = true;
+        });
+
+        stream
     }
 
     ///

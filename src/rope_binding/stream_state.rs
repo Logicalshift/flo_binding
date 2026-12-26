@@ -20,5 +20,8 @@ Attribute:  Clone+PartialEq+Default {
     pub (super) pending_changes: VecDeque<RopeAction<Cell, Attribute>>,
 
     /// True if the rope has indicated there are changes waiting to be pulled
-    pub (super) needs_pull: bool
+    pub (super) needs_pull: bool,
+
+    /// True if the first read should return the entire current content of the rope
+    pub (super) needs_initial_content: bool,
 }

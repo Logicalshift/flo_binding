@@ -26,3 +26,4 @@ similar         = { version = "2.1", optional = true }
 
 [patch.crates-io]
 desync          = { git = "https://github.com/Logicalshift/desync", branch = "v0.9" }
+# flo_rope        = { git = "https://github.com/Logicalshift/flo_rope", branch = "v0.2" }

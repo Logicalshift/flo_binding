@@ -99,6 +99,33 @@ Attribute:  'static+Send+Sync+Clone+Unpin+PartialEq+Default {
     }
 
     ///
+    /// Returns actions that recreate the current content of the rope from empty
+    ///
+    pub (super) fn content_actions(&self) -> Vec<RopeAction<Cell, Attribute>> {
+        // Create an insertion at the start of the destination rope for each attribute run.
+        // Reverse the actions afterwards so that the runs end up in their original order.
+        let mut actions = vec![];
+        let len         = self.rope.len();
+        let mut pos     = 0;
+
+        while pos < len {
+            let (attribute, range) = self.rope.read_attributes(pos);
+            if range.len() == 0 {
+                pos += 1;
+                continue;
+            }
+
+            let cells = self.rope.read_cells(range.clone()).cloned().collect();
+            actions.push(RopeAction::ReplaceAttributes(0..0, cells, attribute.clone()));
+
+            pos = range.end;
+        }
+
+        actions.reverse();
+        actions
+    }
+
+    ///
     /// Sets a stream to wake when the rope changes
     ///
     pub (super) fn wake_stream(&mut self, stream_id: usize, waker: Waker) {

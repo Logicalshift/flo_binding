@@ -65,10 +65,23 @@ where
                     core.pull_rope();
 
                     // Find the state of this stream
-                    let stream_state = core.stream_states.iter_mut()
-                        .filter(|state| state.identifier == stream_id)
-                        .nth(0)
+                    let stream_index = core.stream_states.iter()
+                        .position(|state| state.identifier == stream_id)
                         .unwrap();
+
+                    // A stream following from empty takes its initial snapshot when it is first
+                    // read, not when it is created. Any changes already queued for this stream
+                    // are represented in that snapshot, so they must not be sent as well.
+                    if core.stream_states[stream_index].needs_initial_content {
+                        let initial_content = core.content_actions();
+                        let stream_state    = &mut core.stream_states[stream_index];
+
+                        stream_state.needs_initial_content = false;
+                        stream_state.pending_changes.clear();
+                        stream_state.pending_changes.extend(initial_content);
+                    }
+
+                    let stream_state = &mut core.stream_states[stream_index];
 
                     // Check for data
                     if stream_state.pending_changes.len() > 0 {
